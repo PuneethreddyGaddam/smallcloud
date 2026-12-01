@@ -1,34 +1,20 @@
-"""Endpoints for creating and inspecting deployed applications."""
+"""Endpoints for creating and deploying applications."""
 
 from __future__ import annotations
 
-import re
-from pathlib import Path
-from typing import Annotated
+import asyncio
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
-from sqlalchemy import select
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
-from app.code_store import (
-    MAX_FILE_BYTES,
-    MAX_REQUIREMENTS_BYTES,
-    CodeStoreError,
-    DeploymentExistsError,
-    FileTooLargeError,
-    InvalidContentError,
-    InvalidFilenameError,
-    UnsupportedFileTypeError,
-    remove_deployment,
-    save_deployment,
-)
+from app.code_store import MAX_FILE_BYTES, MAX_REQUIREMENTS_BYTES
 from app.config import get_settings
 from app.db import get_session
-from app.models import App, AppKind, Deployment, User
-from app.slugs import new_unique_slug
+from app.deploy import DeployError, deploy_new_app
 
 router = APIRouter(prefix="/api", tags=["apps"])
-_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+$")
 
 
 async def _read_limited(upload: UploadFile, *, limit: int) -> bytes:
@@ -42,141 +28,51 @@ async def _read_limited(upload: UploadFile, *, limit: int) -> bytes:
     return content
 
 
-def _detect_kind(filename: str, source: bytes) -> AppKind:
-    """Infer the runtime kind from the file extension and Python imports."""
-    if Path(filename).suffix.lower() == ".html":
-        return AppKind.static
-
-    source_text = source.decode("utf-8-sig", errors="ignore")
-    if re.search(r"^\s*(?:from\s+streamlit\b|import\s+streamlit\b)", source_text, re.M):
-        return AppKind.streamlit
-    if re.search(r"^\s*(?:from\s+flask\b|import\s+flask\b)", source_text, re.M):
-        return AppKind.flask
-    if re.search(r"^\s*(?:from\s+fastapi\b|import\s+fastapi\b)", source_text, re.M):
-        return AppKind.fastapi
-    return AppKind.script
-
-
-@router.post("/deploy", status_code=201)
-async def deploy_app(
+@router.post("/apps", status_code=201)
+async def create_app(
     request: Request,
     file: Annotated[UploadFile, File()],
-    owner_email: Annotated[str, Form()],
     session: Annotated[Session, Depends(get_session)],
+    owner_email: Annotated[str, Form()] = "owner@example.com",
     name: Annotated[str | None, Form()] = None,
     requirements: Annotated[UploadFile | None, File()] = None,
-) -> dict[str, str | int | bool]:
-    """Store a Python or HTML deployment and create its app records.
-
-    M1 runs without login, so the caller supplies the owner email. Runtime
-    startup is handled by the runtime integration once its shared interface
-    is in place; this endpoint records the deployment and returns its route.
-    """
-    filename = file.filename or ""
-    suffix = Path(filename).suffix.lower()
-    if suffix not in {".py", ".html"}:
-        raise HTTPException(status_code=415, detail="Upload a .py or .html file.")
-
-    email = owner_email.strip().lower()
-    if len(email) > 320 or not _EMAIL_RE.fullmatch(email):
-        raise HTTPException(
-            status_code=422, detail="Enter a valid owner email address."
-        )
-
-    app_name = (name or Path(filename).stem).strip()
-    if not app_name or len(app_name) > 100:
-        raise HTTPException(
-            status_code=422, detail="The app name must be between 1 and 100 characters."
-        )
-
+) -> dict[str, Any]:
+    """Deploy a new Python or HTML application from an uploaded file."""
     source = await _read_limited(file, limit=MAX_FILE_BYTES)
 
+    requirements_filename: str | None = None
     requirements_bytes: bytes | None = None
     if requirements is not None and requirements.filename:
-        if suffix != ".py":
-            raise HTTPException(
-                status_code=422,
-                detail="A requirements.txt file can only be uploaded with a Python app.",
-            )
-        if Path(requirements.filename).name.lower() != "requirements.txt":
-            raise HTTPException(
-                status_code=422,
-                detail="The optional dependency file must be named requirements.txt.",
-            )
+        requirements_filename = requirements.filename
         requirements_bytes = await _read_limited(
             requirements, limit=MAX_REQUIREMENTS_BYTES
         )
-        try:
-            requirements_bytes.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise HTTPException(
-                status_code=422, detail="requirements.txt must be a UTF-8 text file."
-            ) from exc
 
-    kind = _detect_kind(filename, source)
-    user = session.scalar(select(User).where(User.email == email))
-    if user is None:
-        user = User(email=email)
-        session.add(user)
-        session.flush()
-
-    app_record = App(
-        owner_id=user.id,
-        slug=new_unique_slug(session),
-        name=app_name,
-        kind=kind.value,
-    )
-    session.add(app_record)
-    session.flush()
-
-    stored_path: Path | None = None
-    try:
-        stored = save_deployment(
-            app_record.id,
-            1,
-            filename=filename,
-            content=source,
-            requirements=requirements_bytes,
-        )
-        stored_path = stored.path
-        session.add(
-            Deployment(
-                app_id=app_record.id,
-                version=1,
-                code_path=str((stored.path / stored.main_file).resolve()),
-                has_requirements=stored.has_requirements,
-            )
-        )
-        session.commit()
-    except CodeStoreError as exc:
-        session.rollback()
-        if isinstance(exc, FileTooLargeError):
-            status_code = 413
-        elif isinstance(exc, DeploymentExistsError):
-            status_code = 409
-        elif isinstance(
-            exc,
-            (InvalidContentError, InvalidFilenameError, UnsupportedFileTypeError),
-        ):
-            status_code = 422
-        else:
-            status_code = 500
-        raise HTTPException(status_code=status_code, detail=exc.message) from exc
-    except Exception:
-        session.rollback()
-        if stored_path is not None:
-            remove_deployment(app_record.id, 1)
-        raise
-
-    settings_domain = (get_settings().apps_domain or "localhost").strip(".")
+    settings = get_settings()
+    runtime = getattr(request.app.state, "runtime", None)
     port = request.url.port or 8000
-    url = f"{request.url.scheme}://{app_record.slug}.{settings_domain}:{port}"
-    return {
-        "id": app_record.id,
-        "slug": app_record.slug,
-        "name": app_record.name,
-        "kind": app_record.kind,
-        "status": app_record.status,
-        "url": url,
-        "has_requirements": requirements_bytes is not None,
-    }
+
+    try:
+        result = await asyncio.to_thread(
+            deploy_new_app,
+            session=session,
+            runtime=runtime,
+            owner_email=owner_email,
+            filename=file.filename or "",
+            content=source,
+            name=name,
+            requirements_filename=requirements_filename,
+            requirements_content=requirements_bytes,
+            scheme=request.url.scheme,
+            apps_domain=settings.apps_domain,
+            port=port,
+        )
+    except DeployError as exc:
+        if exc.error is not None:
+            return JSONResponse(  # type: ignore[return-value]
+                status_code=exc.status_code,
+                content={"detail": exc.detail, "error": exc.error.to_dict()},
+            )
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    return result.to_dict()
