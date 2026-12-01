@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.code_store import (
@@ -173,50 +174,83 @@ def deploy_new_app(
     if detection.problems:
         raise DeployError(422, detection.problems[0])
 
-    user = session.scalar(select(User).where(User.email == email))
-    if user is None:
-        user = User(email=email)
-        session.add(user)
-        session.flush()
-
-    app_record = App(
-        owner_id=user.id,
-        slug=new_unique_slug(session),
-        name=app_name,
-        kind=detection.kind,
-        status=AppStatus.stopped.value,
-    )
-    session.add(app_record)
-    session.flush()
-
+    app_record: App | None = None
     stored_path: Path | None = None
-    try:
-        stored = save_deployment(
-            app_record.id,
-            1,
-            filename=filename,
-            content=content,
-            requirements=requirements_content,
-            root=code_root,
+    stored = None
+
+    for attempt in range(3):
+        user = session.scalar(select(User).where(User.email == email))
+        if user is None:
+            user = User(email=email)
+            session.add(user)
+            try:
+                session.flush()
+            except IntegrityError:
+                session.rollback()
+                user = session.scalar(select(User).where(User.email == email))
+                if user is None:
+                    if attempt == 2:
+                        raise DeployError(
+                            500,
+                            "Could not create your app right now. Please try again.",
+                        ) from None
+                    continue
+
+        app_record = App(
+            owner_id=user.id,
+            slug=new_unique_slug(session),
+            name=app_name,
+            kind=detection.kind,
+            status=AppStatus.stopped.value,
         )
-        stored_path = stored.path
-        session.add(
-            Deployment(
-                app_id=app_record.id,
-                version=1,
-                code_path=str(stored.path),
-                has_requirements=stored.has_requirements,
+        session.add(app_record)
+        try:
+            session.flush()
+        except IntegrityError:
+            session.rollback()
+            if attempt == 2:
+                raise DeployError(
+                    500, "Could not create your app right now. Please try again."
+                ) from None
+            continue
+
+        try:
+            stored = save_deployment(
+                app_record.id,
+                1,
+                filename=filename,
+                content=content,
+                requirements=requirements_content,
+                root=code_root,
             )
-        )
-        session.commit()
-    except CodeStoreError as exc:
-        session.rollback()
-        raise DeployError(_map_code_store_status(exc), exc.message) from exc
-    except Exception:
-        session.rollback()
-        if stored_path is not None:
-            remove_deployment(app_record.id, 1, root=code_root)
-        raise
+            stored_path = stored.path
+            session.add(
+                Deployment(
+                    app_id=app_record.id,
+                    version=1,
+                    code_path=str(stored.path),
+                    has_requirements=stored.has_requirements,
+                )
+            )
+            session.commit()
+            break
+        except CodeStoreError as exc:
+            session.rollback()
+            raise DeployError(_map_code_store_status(exc), exc.message) from exc
+        except OSError as exc:
+            session.rollback()
+            if stored_path is not None:
+                remove_deployment(app_record.id, 1, root=code_root)
+            raise DeployError(
+                500, "Could not save your app files right now. Please try again."
+            ) from exc
+        except Exception:
+            session.rollback()
+            if stored_path is not None:
+                remove_deployment(app_record.id, 1, root=code_root)
+            raise
+
+    assert app_record is not None and stored is not None
 
     if runtime is not None:
         try:

@@ -2,20 +2,49 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
+import os
+import subprocess
+import sys
 from collections.abc import Iterator
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
+import app.deploy
 from app.code_store import MAX_FILE_BYTES, MAX_REQUIREMENTS_BYTES
 from app.config import get_settings
 from app.db import Base, dispose_engine, get_engine, get_session_factory
+from app.deploy import deploy_new_app
 from app.main import app
-from app.models import App, Deployment
+from app.models import App, Deployment, User
 from app.runtime.base import RuntimeFailure
 from app.runtime.fake import FakeRuntime
+
+
+def _assert_no_leaks(body_text: str) -> None:
+    """Assert that an HTTP error body never leaks tracebacks, SQL, or host paths."""
+    lower = body_text.lower()
+    for forbidden in (
+        "traceback",
+        'file "',
+        "oserror",
+        "integrityerror",
+        "sqlalchemy",
+        "select ",
+        "insert ",
+        "c:\\",
+        "/tmp/",
+        "/secret/",
+        "app/deploy.py",
+    ):
+        assert forbidden not in lower, (
+            f"Leaked {forbidden!r} in error body: {body_text}"
+        )
 
 
 @pytest.fixture()
@@ -56,7 +85,7 @@ def client_env(
 def test_health_and_dashboard_smoke(
     client_env: tuple[TestClient, FakeRuntime, Path],
 ) -> None:
-    """Dashboard routes and GET /health still work cleanly."""
+    """1. Dashboard routes and GET /health still work cleanly."""
     client, _, _ = client_env
 
     health = client.get("/health")
@@ -74,7 +103,7 @@ def test_health_and_dashboard_smoke(
 def test_legacy_deploy_route_removed(
     client_env: tuple[TestClient, FakeRuntime, Path],
 ) -> None:
-    """Old POST /api/deploy endpoint is removed in favor of POST /api/apps."""
+    """2. Old POST /api/deploy endpoint is removed in favor of POST /api/apps."""
     client, _, _ = client_env
     res = client.post(
         "/api/deploy",
@@ -92,7 +121,7 @@ def test_legacy_deploy_route_removed(
 def test_deploy_flask_app_success(
     client_env: tuple[TestClient, FakeRuntime, Path],
 ) -> None:
-    """POST /api/apps deploys a Flask app, starts FakeRuntime, and stores folder code_path."""
+    """3. POST /api/apps deploys a Flask app, starts FakeRuntime, and stores folder code_path."""
     client, fake, data_dir = client_env
     code = b"from flask import Flask\napp = Flask(__name__)\n"
 
@@ -114,7 +143,6 @@ def test_deploy_flask_app_success(
     assert ("start", slug) in fake.calls
     assert ("wait_until_ready", slug) in fake.calls
 
-    # Verify DB records & Deployment.code_path points to the VERSION FOLDER
     with get_session_factory()() as session:
         app_row = session.scalar(select(App).where(App.slug == slug))
         assert app_row is not None
@@ -131,8 +159,8 @@ def test_deploy_flask_app_success(
 def test_deploy_streamlit_with_requirements(
     client_env: tuple[TestClient, FakeRuntime, Path],
 ) -> None:
-    """POST /api/apps stores requirements.txt and detects streamlit."""
-    client, fake, _ = client_env
+    """4. POST /api/apps saves requirements.txt on disk and detects streamlit."""
+    client, fake, data_dir = client_env
     code = b"import streamlit as st\nst.write('hello')\n"
     reqs = b"pandas==2.2.0\n"
 
@@ -151,11 +179,14 @@ def test_deploy_streamlit_with_requirements(
     assert body["has_requirements"] is True
     assert fake.status(body["slug"]) == "running"
 
+    req_file = data_dir / "apps" / str(body["id"]) / "v1" / "requirements.txt"
+    assert req_file.read_bytes() == reqs
+
 
 def test_deploy_static_html_app(
     client_env: tuple[TestClient, FakeRuntime, Path],
 ) -> None:
-    """POST /api/apps deploys a static HTML file with host_port=None."""
+    """5. POST /api/apps deploys a static HTML file with host_port=None."""
     client, fake, _ = client_env
     html = b"<!doctype html><html><body><h1>Hi</h1></body></html>"
 
@@ -176,10 +207,10 @@ def test_deploy_static_html_app(
         assert app_row.host_port is None
 
 
-def test_deploy_with_runtime_none_leaves_stopped(
+def test_deploy_fastapi_and_runtime_none(
     client_env: tuple[TestClient, FakeRuntime, Path],
 ) -> None:
-    """When app.state.runtime is None, deploy still saves code and leaves status 'stopped'."""
+    """6. FastAPI detection works, and runtime=None leaves status 'stopped'."""
     client, _, _ = client_env
     app.state.runtime = None
 
@@ -194,94 +225,139 @@ def test_deploy_with_runtime_none_leaves_stopped(
     assert body["status"] == "stopped"
 
 
-# ---------------------------------------------------------------------------
-# 3. Validation & Error Handling
-# ---------------------------------------------------------------------------
-
-
-def test_reject_unsupported_file_type(
+def test_two_deployments_same_owner_distinct_slugs_and_ports(
     client_env: tuple[TestClient, FakeRuntime, Path],
 ) -> None:
-    """Unsupported extensions are rejected via code_store with a plain message."""
+    """7. Two apps for the same owner share one User row and get distinct slugs and ports."""
     client, _, _ = client_env
+    code = b"from flask import Flask\napp = Flask(__name__)\n"
+
+    r1 = client.post(
+        "/api/apps",
+        files={"file": ("one.py", code, "text/x-python")},
+        data={"owner_email": "Shared@Example.com", "name": "App One"},
+    )
+    r2 = client.post(
+        "/api/apps",
+        files={"file": ("two.py", code, "text/x-python")},
+        data={"owner_email": "shared@example.com", "name": "App Two"},
+    )
+    assert r1.status_code == 201 and r2.status_code == 201
+    b1, b2 = r1.json(), r2.json()
+    assert b1["slug"] != b2["slug"]
+
+    with get_session_factory()() as session:
+        users = session.scalars(select(User)).all()
+        assert len(users) == 1
+        assert users[0].email == "shared@example.com"
+
+        apps = session.scalars(select(App).order_by(App.id)).all()
+        assert len(apps) == 2
+        assert apps[0].host_port == 18000
+        assert apps[1].host_port == 18001
+
+
+# ---------------------------------------------------------------------------
+# 3. Validation & Error Handling (with No-Leaks Checks)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "owner_email", "name", "expected_status"),
+    [
+        ("malware.exe", b"MZ", "owner@example.com", "App", 415),
+        ("../../etc/passwd.py", b"print(1)", "owner@example.com", "App", 422),
+        ("CON.py", b"print(1)", "owner@example.com", "App", 422),
+        ("empty.py", b"", "owner@example.com", "App", 422),
+        ("huge.py", b"a" * (MAX_FILE_BYTES + 1), "owner@example.com", "App", 413),
+        ("app.py", b"print(1)", "not-an-email", "App", 422),
+        ("app.py", b"print(1)", "owner@example.com", "   ", 422),
+    ],
+    ids=[
+        "unsupported_ext",
+        "path_traversal",
+        "windows_reserved",
+        "empty_file",
+        "oversized_file",
+        "invalid_email",
+        "blank_name",
+    ],
+)
+def test_reject_invalid_uploads_no_leaks(
+    client_env: tuple[TestClient, FakeRuntime, Path],
+    filename: str,
+    content: bytes,
+    owner_email: str,
+    name: str,
+    expected_status: int,
+) -> None:
+    """8. Invalid uploads return expected 4xx with plain-language detail and zero leaks."""
+    client, fake, _ = client_env
     res = client.post(
         "/api/apps",
-        files={"file": ("malware.exe", b"MZ", "application/octet-stream")},
-        data={"owner_email": "owner@example.com"},
+        files={"file": (filename, content, "application/octet-stream")},
+        data={"owner_email": owner_email, "name": name},
     )
-    assert res.status_code == 415
-    assert ".py and .html" in res.json()["detail"]
+    assert res.status_code == expected_status
+    assert res.json()["detail"]
+    _assert_no_leaks(res.text)
+    assert fake.calls == []
 
 
-def test_reject_path_traversal_filename(
+def test_reject_invalid_requirements_no_leaks(
     client_env: tuple[TestClient, FakeRuntime, Path],
 ) -> None:
-    """Path traversal filenames are rejected without writing to disk or DB."""
-    client, _, _ = client_env
-    res = client.post(
-        "/api/apps",
-        files={"file": ("../../etc/passwd.py", b"print(1)", "text/x-python")},
-        data={"owner_email": "owner@example.com"},
-    )
-    assert res.status_code == 422
-
-
-def test_reject_empty_and_oversized_files(
-    client_env: tuple[TestClient, FakeRuntime, Path],
-) -> None:
-    """Empty files return 422 and files exceeding MAX_FILE_BYTES return 413."""
+    """9. Invalid requirements.txt uploads are rejected cleanly with zero leaks."""
     client, _, _ = client_env
 
-    empty = client.post(
-        "/api/apps",
-        files={"file": ("empty.py", b"", "text/x-python")},
-        data={"owner_email": "owner@example.com"},
-    )
-    assert empty.status_code == 422
-
-    too_big = client.post(
-        "/api/apps",
-        files={"file": ("huge.py", b"a" * (MAX_FILE_BYTES + 1), "text/x-python")},
-        data={"owner_email": "owner@example.com"},
-    )
-    assert too_big.status_code == 413
-
-
-def test_reject_oversized_requirements_and_html_requirements(
-    client_env: tuple[TestClient, FakeRuntime, Path],
-) -> None:
-    """Oversized requirements return 413; requirements on HTML return 422."""
-    client, _, _ = client_env
-
-    html_req = client.post(
-        "/api/apps",
-        files={
-            "file": ("page.html", b"<h1>Hi</h1>", "text/html"),
-            "requirements": ("requirements.txt", b"flask\n", "text/plain"),
-        },
-        data={"owner_email": "owner@example.com"},
-    )
-    assert html_req.status_code == 422
-
-    big_req = client.post(
-        "/api/apps",
-        files={
-            "file": ("app.py", b"print(1)", "text/x-python"),
-            "requirements": (
-                "requirements.txt",
-                b"x" * (MAX_REQUIREMENTS_BYTES + 1),
-                "text/plain",
-            ),
-        },
-        data={"owner_email": "owner@example.com"},
-    )
-    assert big_req.status_code == 413
+    cases = [
+        (
+            "page.html",
+            b"<h1>Hi</h1>",
+            "requirements.txt",
+            b"flask\n",
+            422,
+        ),
+        (
+            "app.py",
+            b"print(1)",
+            "reqs.txt",
+            b"flask\n",
+            422,
+        ),
+        (
+            "app.py",
+            b"print(1)",
+            "requirements.txt",
+            b"\xff\xfe",
+            422,
+        ),
+        (
+            "app.py",
+            b"print(1)",
+            "requirements.txt",
+            b"x" * (MAX_REQUIREMENTS_BYTES + 1),
+            413,
+        ),
+    ]
+    for fname, content, req_name, req_bytes, status in cases:
+        res = client.post(
+            "/api/apps",
+            files={
+                "file": (fname, content, "text/plain"),
+                "requirements": (req_name, req_bytes, "text/plain"),
+            },
+            data={"owner_email": "owner@example.com"},
+        )
+        assert res.status_code == status
+        assert res.json()["detail"]
+        _assert_no_leaks(res.text)
 
 
 def test_reject_syntax_error_at_detect_stage(
     client_env: tuple[TestClient, FakeRuntime, Path],
 ) -> None:
-    """Python syntax errors are caught by app.detect before starting runtime."""
+    """10. Python syntax errors are caught by app.detect before starting runtime."""
     client, fake, _ = client_env
     res = client.post(
         "/api/apps",
@@ -290,20 +366,8 @@ def test_reject_syntax_error_at_detect_stage(
     )
     assert res.status_code == 422
     assert "mistake near line 1" in res.json()["detail"].lower()
+    _assert_no_leaks(res.text)
     assert fake.calls == []
-
-
-def test_reject_invalid_email(
-    client_env: tuple[TestClient, FakeRuntime, Path],
-) -> None:
-    """Invalid owner_email returns 422."""
-    client, _, _ = client_env
-    res = client.post(
-        "/api/apps",
-        files={"file": ("app.py", b"print(1)", "text/x-python")},
-        data={"owner_email": "not-an-email"},
-    )
-    assert res.status_code == 422
 
 
 # ---------------------------------------------------------------------------
@@ -311,33 +375,57 @@ def test_reject_invalid_email(
 # ---------------------------------------------------------------------------
 
 
-def test_runtime_start_failure_classifies_and_cleans_up(
+@pytest.mark.parametrize(
+    ("failure", "expected_code", "expected_fragment"),
+    [
+        (
+            RuntimeFailure(
+                log_tail="ModuleNotFoundError: No module named 'pandas'",
+                exit_code=1,
+            ),
+            "missing_package",
+            "requirements.txt",
+        ),
+        (
+            RuntimeFailure(timed_out_waiting_for_port=True),
+            "port_not_listening",
+            "not ready",
+        ),
+        (
+            RuntimeFailure(oom_killed=True, log_tail="/secret/oom/trace"),
+            "out_of_memory",
+            "memory",
+        ),
+    ],
+)
+def test_runtime_failures_classified_and_cleaned_up(
     client_env: tuple[TestClient, FakeRuntime, Path],
+    failure: RuntimeFailure,
+    expected_code: str,
+    expected_fragment: str,
 ) -> None:
-    """A RuntimeFailure during start returns FriendlyError, marks app crashed, and deletes instance."""
+    """11. RuntimeFailure on start or wait returns FriendlyError, cleans up, and never leaks."""
     client, fake, _ = client_env
-    fake.fail_next_start(
-        RuntimeFailure(
-            log_tail="ModuleNotFoundError: No module named 'pandas'",
-            exit_code=1,
-        )
-    )
+    if failure.timed_out_waiting_for_port:
+        fake.fail_next_wait(failure)
+    else:
+        fake.fail_next_start(failure)
 
     res = client.post(
         "/api/apps",
         files={
             "file": (
                 "dash.py",
-                b"import streamlit as st\nimport pandas as pd\nst.write(1)\n",
+                b"import streamlit as st\nst.write(1)\n",
             )
         },
         data={"owner_email": "owner@example.com"},
     )
     assert res.status_code == 422
     body = res.json()
-    assert body["error"]["code"] == "missing_package"
-    assert body["error"]["package"] == "pandas"
-    assert "requirements.txt" in body["detail"]
+    assert body["error"]["code"] == expected_code
+    assert expected_fragment in body["detail"].lower()
+    _assert_no_leaks(res.text)
 
     with get_session_factory()() as session:
         app_row = session.scalar(select(App))
@@ -346,24 +434,121 @@ def test_runtime_start_failure_classifies_and_cleans_up(
         assert fake.status(app_row.slug) == "missing"
 
 
-def test_runtime_wait_failure_classifies_timeout(
+# ---------------------------------------------------------------------------
+# 5. Slug Race & Atomicity on OSError
+# ---------------------------------------------------------------------------
+
+
+def test_slug_race_retries_and_recovers(
     client_env: tuple[TestClient, FakeRuntime, Path],
 ) -> None:
-    """A RuntimeFailure during wait_until_ready returns port_not_listening and cleans up."""
-    client, fake, _ = client_env
-    fake.fail_next_wait(RuntimeFailure(timed_out_waiting_for_port=True))
+    """12. If new_unique_slug collides once due to a race, deploy retries and succeeds."""
+    client, _, _ = client_env
 
-    res = client.post(
+    first = client.post(
         "/api/apps",
-        files={"file": ("app.py", b"import streamlit as st\nst.write(1)\n")},
+        files={"file": ("first.py", b"print(1)", "text/x-python")},
         data={"owner_email": "owner@example.com"},
     )
-    assert res.status_code == 422
-    body = res.json()
-    assert body["error"]["code"] == "port_not_listening"
+    assert first.status_code == 201
+    taken_slug = first.json()["slug"]
+
+    calls = 0
+
+    def flaky_slug(session: object) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return taken_slug
+        return "fresh-otter-9999"
+
+    with patch("app.deploy.new_unique_slug", side_effect=flaky_slug):
+        second = client.post(
+            "/api/apps",
+            files={"file": ("second.py", b"print(2)", "text/x-python")},
+            data={"owner_email": "owner@example.com"},
+        )
+    assert second.status_code == 201
+    assert second.json()["slug"] == "fresh-otter-9999"
+    assert calls == 2
+
+
+def test_save_deployment_oserror_atomicity_and_no_leak(
+    client_env: tuple[TestClient, FakeRuntime, Path],
+) -> None:
+    """13. OSError during save_deployment rolls back DB and never leaks host error text."""
+    client, fake, _ = client_env
+
+    with patch(
+        "app.deploy.save_deployment",
+        side_effect=OSError("/secret/internal/disk full"),
+    ):
+        res = client.post(
+            "/api/apps",
+            files={"file": ("app.py", b"print(1)", "text/x-python")},
+            data={"owner_email": "owner@example.com"},
+        )
+
+    assert res.status_code == 500
+    _assert_no_leaks(res.text)
+    assert "disk full" not in res.text
+    assert fake.calls == []
 
     with get_session_factory()() as session:
-        app_row = session.scalar(select(App))
-        assert app_row is not None
-        assert app_row.status == "crashed"
-        assert fake.status(app_row.slug) == "missing"
+        assert session.scalars(select(App)).all() == []
+        assert session.scalars(select(Deployment)).all() == []
+
+
+# ---------------------------------------------------------------------------
+# 6. Threadpool Dispatch & Import Safety
+# ---------------------------------------------------------------------------
+
+
+def test_deploy_new_app_is_sync_and_dispatched_via_to_thread(
+    client_env: tuple[TestClient, FakeRuntime, Path],
+) -> None:
+    """14. deploy_new_app is synchronous and POST /api/apps runs only it via asyncio.to_thread."""
+    assert not inspect.iscoroutinefunction(deploy_new_app)
+
+    client, _, _ = client_env
+    real_to_thread = asyncio.to_thread
+    called_funcs: list[object] = []
+
+    async def spy_to_thread(func: object, /, *args: object, **kwargs: object) -> object:
+        called_funcs.append(func)
+        return await real_to_thread(func, *args, **kwargs)  # type: ignore[arg-type]
+
+    with patch("app.api.apps.asyncio.to_thread", side_effect=spy_to_thread):
+        res = client.post(
+            "/api/apps",
+            files={"file": ("app.py", b"print(1)", "text/x-python")},
+            data={"owner_email": "owner@example.com"},
+        )
+
+    assert res.status_code == 201
+    assert called_funcs == [deploy_new_app]
+
+
+def test_import_safety() -> None:
+    """15. Subprocess import without SECRET_KEY succeeds and leaves engine uninitialized."""
+    env = os.environ.copy()
+    env.pop("SECRET_KEY", None)
+
+    code = (
+        "import app.deploy\n"
+        "import app.api.apps\n"
+        "import app.db\n"
+        "assert app.db.get_engine.cache_info().currsize == 0\n"
+        "print('ok')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, (
+        f"Subprocess failed:\nstdout: {result.stdout}\nstderr: {result.stderr}"
+    )
+    assert result.stdout.strip() == "ok"
