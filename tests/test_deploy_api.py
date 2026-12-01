@@ -26,6 +26,22 @@ from app.runtime.base import RuntimeFailure
 from app.runtime.fake import FakeRuntime
 
 
+def _assert_error_shape(body: object) -> dict[str, str]:
+    """Assert that a DeployError JSON body has strictly {"error": {code, message, suggestion}}."""
+    assert isinstance(body, dict)
+    assert set(body.keys()) == {"error"}, f"Expected only 'error' key, got: {body}"
+    err = body["error"]
+    assert isinstance(err, dict)
+    assert set(err.keys()) == {"code", "message", "suggestion"}, (
+        f"Expected exact keys code/message/suggestion, got: {err}"
+    )
+    for key in ("code", "message", "suggestion"):
+        assert isinstance(err[key], str) and err[key].strip(), (
+            f"error.{key} must be a non-empty string, got: {err[key]!r}"
+        )
+    return err
+
+
 def _assert_no_leaks(body_text: str) -> None:
     """Assert that an HTTP error body never leaks tracebacks, SQL, or host paths."""
     lower = body_text.lower()
@@ -299,7 +315,7 @@ def test_reject_invalid_uploads_no_leaks(
         data={"owner_email": owner_email, "name": name},
     )
     assert res.status_code == expected_status
-    assert res.json()["detail"]
+    _assert_error_shape(res.json())
     _assert_no_leaks(res.text)
     assert fake.calls == []
 
@@ -350,7 +366,7 @@ def test_reject_invalid_requirements_no_leaks(
             data={"owner_email": "owner@example.com"},
         )
         assert res.status_code == status
-        assert res.json()["detail"]
+        _assert_error_shape(res.json())
         _assert_no_leaks(res.text)
 
 
@@ -365,7 +381,10 @@ def test_reject_syntax_error_at_detect_stage(
         data={"owner_email": "owner@example.com"},
     )
     assert res.status_code == 422
-    assert "mistake near line 1" in res.json()["detail"].lower()
+    err = _assert_error_shape(res.json())
+    assert err["code"] == "code_problem"
+    assert "mistake near line 1" in err["message"].lower()
+    assert err["suggestion"] == "Fix the problem and upload again."
     _assert_no_leaks(res.text)
     assert fake.calls == []
 
@@ -422,9 +441,9 @@ def test_runtime_failures_classified_and_cleaned_up(
         data={"owner_email": "owner@example.com"},
     )
     assert res.status_code == 422
-    body = res.json()
-    assert body["error"]["code"] == expected_code
-    assert expected_fragment in body["detail"].lower()
+    err = _assert_error_shape(res.json())
+    assert err["code"] == expected_code
+    assert expected_fragment in f"{err['message']} {err['suggestion']}".lower()
     _assert_no_leaks(res.text)
 
     with get_session_factory()() as session:
@@ -490,6 +509,7 @@ def test_save_deployment_oserror_atomicity_and_no_leak(
         )
 
     assert res.status_code == 500
+    _assert_error_shape(res.json())
     _assert_no_leaks(res.text)
     assert "disk full" not in res.text
     assert fake.calls == []
@@ -497,6 +517,88 @@ def test_save_deployment_oserror_atomicity_and_no_leak(
     with get_session_factory()() as session:
         assert session.scalars(select(App)).all() == []
         assert session.scalars(select(Deployment)).all() == []
+
+
+def test_all_deploy_error_responses_use_canonical_shape(
+    client_env: tuple[TestClient, FakeRuntime, Path],
+) -> None:
+    """14. Every DeployError case uses {"error": {"code", "message", "suggestion"}}; FastAPI 422 keeps default shape."""
+    client, fake, _ = client_env
+
+    # FastAPI missing-field validation keeps default {"detail": [...]} shape
+    missing_field = client.post("/api/apps", data={"owner_email": "owner@example.com"})
+    assert missing_field.status_code == 422
+    assert "detail" in missing_field.json()
+
+    # All DeployError cases return strictly {"error": {"code", "message", "suggestion"}}
+    error_requests = [
+        client.post(
+            "/api/apps",
+            files={"file": ("malware.exe", b"MZ")},
+            data={"owner_email": "owner@example.com"},
+        ),
+        client.post(
+            "/api/apps",
+            files={"file": ("../../etc/passwd.py", b"print(1)")},
+            data={"owner_email": "owner@example.com"},
+        ),
+        client.post(
+            "/api/apps",
+            files={"file": ("empty.py", b"")},
+            data={"owner_email": "owner@example.com"},
+        ),
+        client.post(
+            "/api/apps",
+            files={"file": ("huge.py", b"a" * (MAX_FILE_BYTES + 1))},
+            data={"owner_email": "owner@example.com"},
+        ),
+        client.post(
+            "/api/apps",
+            files={"file": ("app.py", b"print(1)")},
+            data={"owner_email": "bad-email"},
+        ),
+        client.post(
+            "/api/apps",
+            files={"file": ("app.py", b"print(1)")},
+            data={"owner_email": "owner@example.com", "name": "   "},
+        ),
+        client.post(
+            "/api/apps",
+            files={
+                "file": ("page.html", b"<h1>Hi</h1>"),
+                "requirements": ("requirements.txt", b"flask\n"),
+            },
+            data={"owner_email": "owner@example.com"},
+        ),
+        client.post(
+            "/api/apps",
+            files={"file": ("broken.py", b"def (:\n")},
+            data={"owner_email": "owner@example.com"},
+        ),
+    ]
+
+    for res in error_requests:
+        _assert_error_shape(res.json())
+        _assert_no_leaks(res.text)
+
+    # RuntimeFailure and OSError cases
+    fake.fail_next_start(RuntimeFailure(oom_killed=True))
+    oom_res = client.post(
+        "/api/apps",
+        files={"file": ("app.py", b"import streamlit as st\nst.write(1)\n")},
+        data={"owner_email": "owner@example.com"},
+    )
+    oom_err = _assert_error_shape(oom_res.json())
+    assert oom_err["code"] == "out_of_memory"
+
+    with patch("app.deploy.save_deployment", side_effect=OSError("disk full")):
+        os_res = client.post(
+            "/api/apps",
+            files={"file": ("app.py", b"print(1)")},
+            data={"owner_email": "owner@example.com"},
+        )
+    os_err = _assert_error_shape(os_res.json())
+    assert os_err["code"] == "storage_error"
 
 
 # ---------------------------------------------------------------------------
