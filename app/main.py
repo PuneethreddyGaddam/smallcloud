@@ -17,6 +17,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Small Cloud", lifespan=lifespan)
+app.state.runtime = None
 app.include_router(apps_router)
 app.include_router(dashboard_router)
 
