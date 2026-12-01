@@ -202,7 +202,7 @@ def test_deploy_streamlit_with_requirements(
 def test_deploy_static_html_app(
     client_env: tuple[TestClient, FakeRuntime, Path],
 ) -> None:
-    """5. POST /api/apps deploys a static HTML file with host_port=None."""
+    """5. POST /api/apps deploys a static HTML file with host_port=None and status='stopped'."""
     client, fake, _ = client_env
     html = b"<!doctype html><html><body><h1>Hi</h1></body></html>"
 
@@ -214,12 +214,13 @@ def test_deploy_static_html_app(
     assert res.status_code == 201
     body = res.json()
     assert body["kind"] == "static"
-    assert body["status"] == "running"
+    assert body["status"] == "stopped"
     assert fake.status(body["slug"]) == "running"
 
     with get_session_factory()() as session:
         app_row = session.scalar(select(App).where(App.slug == body["slug"]))
         assert app_row is not None
+        assert app_row.status == "stopped"
         assert app_row.host_port is None
 
 

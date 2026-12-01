@@ -348,12 +348,8 @@ def deploy_new_app(
                 AppStatus.running.value,
                 host_port=start_result.host_port,
             )
-        else:
-            # Static apps have no container port; route_lookup.set_status requires
-            # a port for "running", so update the row directly for portless static apps.
-            app_record.status = AppStatus.running.value
-        session.commit()
-        session.refresh(app_record)
+            session.commit()
+            session.refresh(app_record)
 
     clean_domain = (apps_domain or "localhost").strip(".")
     url = f"{scheme}://{app_record.slug}.{clean_domain}:{port}"
