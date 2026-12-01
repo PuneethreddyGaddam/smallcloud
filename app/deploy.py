@@ -33,6 +33,8 @@ from app.runtime.base import Runtime, RuntimeFailure
 from app.slugs import new_unique_slug
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+$")
+PLACEHOLDER_OWNER_EMAIL: str = "owner@smallcloud.local"
+"""Server-side placeholder owner used until T2.4 introduces authentication."""
 
 
 class DeployError(Exception):
@@ -145,9 +147,9 @@ def deploy_new_app(
     *,
     session: Session,
     runtime: Runtime | None,
-    owner_email: str,
     filename: str,
     content: bytes,
+    owner_email: str = PLACEHOLDER_OWNER_EMAIL,
     name: str | None = None,
     requirements_filename: str | None = None,
     requirements_content: bytes | None = None,
@@ -194,12 +196,16 @@ def deploy_new_app(
         raise _from_code_store_error(exc) from exc
 
     app_name = (name if name is not None else Path(filename).stem).strip()
-    if not app_name or len(app_name) > 100:
+    if (
+        not app_name
+        or len(app_name) > 100
+        or any(ord(c) < 32 or ord(c) == 127 for c in app_name)
+    ):
         raise DeployError(
             422,
             "invalid_name",
-            "The app name must be between 1 and 100 characters.",
-            "Enter a short name and try again.",
+            "The app name must be 1 to 100 characters with no control characters.",
+            "Enter a short plain-text name and try again.",
         )
 
     if requirements_content is not None or requirements_filename:

@@ -35,11 +35,11 @@ async def create_app(
     request: Request,
     file: Annotated[UploadFile, File()],
     session: Annotated[Session, Depends(get_session)],
-    owner_email: Annotated[str, Form()] = "owner@example.com",
     name: Annotated[str | None, Form()] = None,
     requirements: Annotated[UploadFile | None, File()] = None,
 ) -> dict[str, Any]:
     """Deploy a new Python or HTML application from an uploaded file."""
+    # TODO(T2.4): Replace server-side placeholder owner with current_user dependency.
     settings = get_settings()
     runtime = getattr(request.app.state, "runtime", None)
     port = request.url.port or 8000
@@ -59,7 +59,6 @@ async def create_app(
             deploy_new_app,
             session=session,
             runtime=runtime,
-            owner_email=owner_email,
             filename=file.filename or "",
             content=source,
             name=name,

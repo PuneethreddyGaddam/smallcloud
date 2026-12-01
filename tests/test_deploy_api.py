@@ -19,7 +19,7 @@ import app.deploy
 from app.code_store import MAX_FILE_BYTES, MAX_REQUIREMENTS_BYTES
 from app.config import get_settings
 from app.db import Base, dispose_engine, get_engine, get_session_factory
-from app.deploy import deploy_new_app
+from app.deploy import PLACEHOLDER_OWNER_EMAIL, deploy_new_app
 from app.main import app
 from app.models import App, Deployment, User
 from app.runtime.base import RuntimeFailure
@@ -245,19 +245,19 @@ def test_deploy_fastapi_and_runtime_none(
 def test_two_deployments_same_owner_distinct_slugs_and_ports(
     client_env: tuple[TestClient, FakeRuntime, Path],
 ) -> None:
-    """7. Two apps for the same owner share one User row and get distinct slugs and ports."""
+    """7. Two apps for the placeholder owner share one User row and get distinct slugs and ports."""
     client, _, _ = client_env
     code = b"from flask import Flask\napp = Flask(__name__)\n"
 
     r1 = client.post(
         "/api/apps",
         files={"file": ("one.py", code, "text/x-python")},
-        data={"owner_email": "Shared@Example.com", "name": "App One"},
+        data={"name": "App One"},
     )
     r2 = client.post(
         "/api/apps",
         files={"file": ("two.py", code, "text/x-python")},
-        data={"owner_email": "shared@example.com", "name": "App Two"},
+        data={"name": "App Two"},
     )
     assert r1.status_code == 201 and r2.status_code == 201
     b1, b2 = r1.json(), r2.json()
@@ -266,12 +266,32 @@ def test_two_deployments_same_owner_distinct_slugs_and_ports(
     with get_session_factory()() as session:
         users = session.scalars(select(User)).all()
         assert len(users) == 1
-        assert users[0].email == "shared@example.com"
+        assert users[0].email == PLACEHOLDER_OWNER_EMAIL
 
         apps = session.scalars(select(App).order_by(App.id)).all()
         assert len(apps) == 2
         assert apps[0].host_port == 18000
         assert apps[1].host_port == 18001
+
+
+def test_client_supplied_owner_email_is_ignored(
+    client_env: tuple[TestClient, FakeRuntime, Path],
+) -> None:
+    """7b. Any owner_email sent in the upload form is ignored; placeholder owner is always used."""
+    client, _, _ = client_env
+    res = client.post(
+        "/api/apps",
+        files={"file": ("app.py", b"print(1)", "text/x-python")},
+        data={"owner_email": "attacker@evil.com", "name": "Ignored Email App"},
+    )
+    assert res.status_code == 201
+
+    with get_session_factory()() as session:
+        attacker = session.scalar(select(User).where(User.email == "attacker@evil.com"))
+        assert attacker is None
+        app_row = session.scalar(select(App).where(App.slug == res.json()["slug"]))
+        assert app_row is not None
+        assert app_row.owner.email == PLACEHOLDER_OWNER_EMAIL
 
 
 # ---------------------------------------------------------------------------
@@ -280,15 +300,18 @@ def test_two_deployments_same_owner_distinct_slugs_and_ports(
 
 
 @pytest.mark.parametrize(
-    ("filename", "content", "owner_email", "name", "expected_status"),
+    ("filename", "content", "name", "expected_status"),
     [
-        ("malware.exe", b"MZ", "owner@example.com", "App", 415),
-        ("../../etc/passwd.py", b"print(1)", "owner@example.com", "App", 422),
-        ("CON.py", b"print(1)", "owner@example.com", "App", 422),
-        ("empty.py", b"", "owner@example.com", "App", 422),
-        ("huge.py", b"a" * (MAX_FILE_BYTES + 1), "owner@example.com", "App", 413),
-        ("app.py", b"print(1)", "not-an-email", "App", 422),
-        ("app.py", b"print(1)", "owner@example.com", "   ", 422),
+        ("malware.exe", b"MZ", "App", 415),
+        ("../../etc/passwd.py", b"print(1)", "App", 422),
+        ("CON.py", b"print(1)", "App", 422),
+        ("empty.py", b"", "App", 422),
+        ("huge.py", b"a" * (MAX_FILE_BYTES + 1), "App", 413),
+        ("app.py", b"print(1)", "   ", 422),
+        ("app.py", b"print(1)", "x" * 101, 422),
+        ("app.py", b"print(1)", "my\napp", 422),
+        ("app.py", b"print(1)\x00", "App", 422),
+        ("app.py", b"\xff\xfe\xfd", "App", 422),
     ],
     ids=[
         "unsupported_ext",
@@ -296,15 +319,17 @@ def test_two_deployments_same_owner_distinct_slugs_and_ports(
         "windows_reserved",
         "empty_file",
         "oversized_file",
-        "invalid_email",
         "blank_name",
+        "name_too_long",
+        "name_with_newline",
+        "file_with_nul_byte",
+        "file_invalid_utf8",
     ],
 )
 def test_reject_invalid_uploads_no_leaks(
     client_env: tuple[TestClient, FakeRuntime, Path],
     filename: str,
     content: bytes,
-    owner_email: str,
     name: str,
     expected_status: int,
 ) -> None:
@@ -313,7 +338,7 @@ def test_reject_invalid_uploads_no_leaks(
     res = client.post(
         "/api/apps",
         files={"file": (filename, content, "application/octet-stream")},
-        data={"owner_email": owner_email, "name": name},
+        data={"name": name},
     )
     assert res.status_code == expected_status
     _assert_error_shape(res.json())
@@ -556,7 +581,7 @@ def test_all_deploy_error_responses_use_canonical_shape(
         client.post(
             "/api/apps",
             files={"file": ("app.py", b"print(1)")},
-            data={"owner_email": "bad-email"},
+            data={"name": "x" * 101},
         ),
         client.post(
             "/api/apps",
