@@ -245,6 +245,14 @@ def deploy_new_app(
             "Fix the problem and upload again.",
         )
 
+    if detection.kind != "static" and runtime is None:
+        raise DeployError(
+            503,
+            "runtime_unavailable",
+            "The app runner is not ready right now.",
+            "Try again in a moment, or deploy a single HTML file.",
+        )
+
     app_record: App | None = None
     stored_path: Path | None = None
     stored = None
@@ -331,7 +339,7 @@ def deploy_new_app(
 
     assert app_record is not None and stored is not None
 
-    if runtime is not None:
+    if detection.kind != "static" and runtime is not None:
         try:
             start_result = runtime.start(app_record.slug, stored.path, detection.kind)
             runtime.wait_until_ready(app_record.slug)

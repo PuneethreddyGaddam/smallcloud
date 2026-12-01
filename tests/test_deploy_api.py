@@ -202,44 +202,68 @@ def test_deploy_streamlit_with_requirements(
 def test_deploy_static_html_app(
     client_env: tuple[TestClient, FakeRuntime, Path],
 ) -> None:
-    """5. POST /api/apps deploys a static HTML file with host_port=None and status='stopped'."""
-    client, fake, _ = client_env
+    """5. POST /api/apps deploys a static HTML file with host_port=None and never touches runtime."""
+    client, fake, data_dir = client_env
     html = b"<!doctype html><html><body><h1>Hi</h1></body></html>"
 
     res = client.post(
         "/api/apps",
         files={"file": ("landing.html", html, "text/html")},
-        data={"owner_email": "carol@example.com"},
     )
     assert res.status_code == 201
     body = res.json()
     assert body["kind"] == "static"
     assert body["status"] == "stopped"
-    assert fake.status(body["slug"]) == "running"
+    assert fake.calls == []
 
     with get_session_factory()() as session:
         app_row = session.scalar(select(App).where(App.slug == body["slug"]))
         assert app_row is not None
         assert app_row.status == "stopped"
         assert app_row.host_port is None
+        saved_html = data_dir / "apps" / str(app_row.id) / "v1" / "index.html"
+        assert saved_html.read_bytes() == html
 
 
-def test_deploy_fastapi_and_runtime_none(
+def test_deploy_static_html_with_runtime_none_succeeds(
     client_env: tuple[TestClient, FakeRuntime, Path],
 ) -> None:
-    """6. FastAPI detection works, and runtime=None leaves status 'stopped'."""
-    client, _, _ = client_env
+    """5b. Static HTML deploy with app.state.runtime=None returns 201, stopped, files stored."""
+    client, _, data_dir = client_env
+    app.state.runtime = None
+    html = b"<!doctype html><html><body><h1>Static Only</h1></body></html>"
+
+    res = client.post(
+        "/api/apps",
+        files={"file": ("hello.html", html, "text/html")},
+    )
+    assert res.status_code == 201
+    body = res.json()
+    assert body["kind"] == "static"
+    assert body["status"] == "stopped"
+    saved_html = data_dir / "apps" / str(body["id"]) / "v1" / "index.html"
+    assert saved_html.read_bytes() == html
+
+
+def test_deploy_flask_with_runtime_none_returns_503(
+    client_env: tuple[TestClient, FakeRuntime, Path],
+) -> None:
+    """6. Non-static (Flask/FastAPI) deploy with runtime=None returns 503 and creates nothing."""
+    client, _, data_dir = client_env
     app.state.runtime = None
 
     res = client.post(
         "/api/apps",
-        files={"file": ("api.py", b"from fastapi import FastAPI\napp = FastAPI()\n")},
-        data={"owner_email": "dave@example.com"},
+        files={"file": ("app.py", b"from flask import Flask\napp = Flask(__name__)\n")},
     )
-    assert res.status_code == 201
-    body = res.json()
-    assert body["kind"] == "fastapi"
-    assert body["status"] == "stopped"
+    assert res.status_code == 503
+    err = _assert_error_shape(res.json())
+    assert err["code"] == "runtime_unavailable"
+
+    with get_session_factory()() as session:
+        assert session.scalars(select(App)).all() == []
+        assert session.scalars(select(Deployment)).all() == []
+    assert not (data_dir / "apps").exists()
 
 
 def test_two_deployments_same_owner_distinct_slugs_and_ports(
