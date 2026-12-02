@@ -194,7 +194,7 @@ def test_not_found_slugs_hostile_hosts_and_paths(
     assert "missing-slug-9999" not in r_unknown.text
     _assert_security_headers(r_unknown.headers)
 
-    # Hostile / invalid hosts
+    # Hostile / invalid hosts (every ASCII hostile host sendable in HTTP headers)
     invalid_hosts = [
         "www.localhost",
         "api.localhost",
@@ -205,15 +205,25 @@ def test_not_found_slugs_hostile_hosts_and_paths(
         "-a.localhost",
         "a-.localhost",
         "x" * 64 + ".localhost",
-        "calm-otter-4821.localhost:0",
-        "calm-otter-4821.localhost:99999",
+        "a..localhost",
+        "calm-otter-4821.localhost:",
         "calm-otter-4821.localhost:abc",
+        "calm-otter-4821.localhost:99999",
+        "calm-otter-4821.localhost:0",
+        "calm-otter-4821.localhost:80:90",
+        "calm-otter-4821@evil.localhost",
         "a b.localhost",
+        "a%2eb.localhost",
+        "a/b.localhost",
+        "a\\b.localhost",
+        "a\x00.localhost",
+        "a\n.localhost",
         "a_b.localhost",
     ]
     for bad_host in invalid_hosts:
         r_bad = client.get("/", headers={"host": bad_host})
         assert r_bad.status_code == 404
+        assert "calm-otter-4821" not in r_bad.text
         _assert_security_headers(r_bad.headers)
 
     # Disallowed / reserved paths on a valid app host

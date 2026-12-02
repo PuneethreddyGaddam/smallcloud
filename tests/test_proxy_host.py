@@ -60,6 +60,8 @@ from app.slugs import SLUG_PATTERN, is_valid_slug
         # Bad apps_domain -> always platform
         ("calm-otter-4821.localhost", "", HostMatch("platform", None)),
         ("calm-otter-4821.localhost", "   ", HostMatch("platform", None)),
+        ("calm-otter-4821.localhost", ".", HostMatch("platform", None)),
+        ("calm-otter-4821.localhost", None, HostMatch("platform", None)),
         ("calm-otter-4821.localhost", ".\u00e9xample.com", HostMatch("platform", None)),
     ],
 )
