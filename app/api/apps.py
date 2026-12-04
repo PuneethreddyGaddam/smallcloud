@@ -17,6 +17,14 @@ from app.deploy import DeployError, deploy_new_app
 router = APIRouter(prefix="/api", tags=["apps"])
 
 
+def build_app_url(request: Request, slug: str) -> str:
+    """Build the public URL for an application from the incoming request."""
+    settings = get_settings()
+    clean_domain = (settings.apps_domain or "localhost").strip(".")
+    port = request.url.port or 8000
+    return f"{request.url.scheme}://{slug}.{clean_domain}:{port}"
+
+
 async def _read_limited(upload: UploadFile, *, limit: int) -> bytes:
     """Read an upload while enforcing its configured size limit."""
     content = await upload.read(limit + 1)
@@ -74,4 +82,6 @@ async def create_app(
             content=exc.to_error_dict(),
         )
 
-    return result.to_dict()
+    payload = result.to_dict()
+    payload["url"] = build_app_url(request, result.slug)
+    return payload

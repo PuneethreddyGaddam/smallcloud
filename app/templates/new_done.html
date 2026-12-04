@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ app_name }} · Deployed · Small Cloud</title>
+    <style>
+      :root {
+        color-scheme: light;
+        font-family: system-ui, -apple-system, sans-serif;
+        color: #1d2939;
+        background: #f7f9fc;
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; }
+      main { max-width: 720px; margin: 0 auto; padding: 2rem 1.25rem 3rem; }
+      .card {
+        background: #fff;
+        border: 1px solid #e4e7ec;
+        border-radius: .75rem;
+        padding: 1.5rem;
+      }
+      h1 { margin: 0 0 .5rem; font-size: 1.75rem; }
+      .meta {
+        display: inline-block;
+        padding: .2rem .6rem;
+        border-radius: 999px;
+        background: #eef2f6;
+        color: #344054;
+        font-size: .85rem;
+        margin-bottom: 1rem;
+      }
+      p { line-height: 1.5; color: #475467; }
+      .link-box {
+        background: #f8fafc;
+        border: 1px solid #e4e7ec;
+        border-radius: .5rem;
+        padding: .9rem 1rem;
+        margin: 1rem 0;
+        word-break: break-all;
+      }
+      .link-box a {
+        display: inline-block;
+        font-weight: 600;
+        color: #175cd3;
+        text-decoration: none;
+        margin-bottom: .45rem;
+      }
+      .link-box a:hover { text-decoration: underline; }
+      .plain-url {
+        display: block;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: .9rem;
+        color: #1d2939;
+        user-select: all;
+      }
+      .warnings {
+        background: #fffaeb;
+        border: 1px solid #fedf89;
+        color: #7a2e0e;
+        border-radius: .5rem;
+        padding: .85rem 1rem;
+        margin: 1rem 0;
+      }
+      .warnings ul { margin: .4rem 0 0; padding-left: 1.2rem; }
+      .actions { margin-top: 1.25rem; }
+      .actions a { color: #175cd3; font-weight: 600; text-decoration: none; }
+      .actions a:hover { text-decoration: underline; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="card">
+        <h1>{{ app_name }}</h1>
+        <span class="meta">{{ app_kind }}</span>
+
+        {% if is_static %}
+        <p>This is a web page, so it is live right now.</p>
+        {% else %}
+        <p>Your app is running.</p>
+        {% endif %}
+
+        <div class="link-box">
+          <a href="{{ app_url }}" target="_blank" rel="noopener noreferrer">{{ app_url }}</a>
+          <span class="plain-url">{{ app_url }}</span>
+        </div>
+
+        {% if warnings %}
+        <div class="warnings">
+          <strong>Heads up:</strong>
+          <ul>
+            {% for warning in warnings %}
+            <li>{{ warning }}</li>
+            {% endfor %}
+          </ul>
+        </div>
+        {% endif %}
+
+        <div class="actions">
+          <a href="/new">Deploy another</a>
+        </div>
+      </div>
+    </main>
+  </body>
+</html>

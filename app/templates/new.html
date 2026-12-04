@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Deploy an app · Small Cloud</title>
+    <style>
+      :root {
+        color-scheme: light;
+        font-family: system-ui, -apple-system, sans-serif;
+        color: #1d2939;
+        background: #f7f9fc;
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; }
+      main { max-width: 720px; margin: 0 auto; padding: 2rem 1.25rem 3rem; }
+      header { margin-bottom: 1.5rem; }
+      h1 { margin: 0 0 .4rem; font-size: 1.75rem; }
+      .muted { color: #475467; line-height: 1.5; margin: 0; }
+      .card {
+        background: #fff;
+        border: 1px solid #e4e7ec;
+        border-radius: .75rem;
+        padding: 1.25rem;
+      }
+      .error-box {
+        background: #fef3f2;
+        border: 1px solid #fecdca;
+        color: #912018;
+        border-radius: .6rem;
+        padding: .9rem 1rem;
+        margin-bottom: 1.25rem;
+      }
+      .error-box p { margin: 0; line-height: 1.45; }
+      .error-box p + p { margin-top: .35rem; }
+      .field { margin-bottom: 1.15rem; }
+      label.field-label, fieldset legend {
+        display: block;
+        font-weight: 600;
+        margin-bottom: .4rem;
+        font-size: .95rem;
+      }
+      input[type="text"], textarea {
+        width: 100%;
+        font: inherit;
+        color: inherit;
+        background: #fff;
+        border: 1px solid #d0d5dd;
+        border-radius: .5rem;
+        padding: .6rem .75rem;
+      }
+      textarea {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: .9rem;
+        line-height: 1.45;
+        resize: vertical;
+      }
+      fieldset {
+        border: 0;
+        padding: 0;
+        margin: 0 0 1.15rem;
+      }
+      .radio-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: .75rem 1.25rem;
+      }
+      .radio-option {
+        display: inline-flex;
+        align-items: center;
+        gap: .4rem;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      details {
+        margin-bottom: 1.25rem;
+        border: 1px solid #e4e7ec;
+        border-radius: .5rem;
+        padding: .65rem .85rem;
+        background: #fcfcfd;
+      }
+      summary {
+        font-weight: 600;
+        cursor: pointer;
+        font-size: .95rem;
+      }
+      details .field { margin-top: .8rem; margin-bottom: 0; }
+      button[type="submit"] {
+        display: inline-block;
+        width: 100%;
+        padding: .75rem 1.25rem;
+        font: inherit;
+        font-weight: 600;
+        color: #fff;
+        background: #175cd3;
+        border: 0;
+        border-radius: .5rem;
+        cursor: pointer;
+      }
+      button[type="submit"]:hover { background: #154cb0; }
+      @media (min-width: 520px) {
+        button[type="submit"] { width: auto; min-width: 10rem; }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>Deploy an app</h1>
+        <p class="muted">
+          Paste your code below to publish it right away. HTML pages work today;
+          Python apps need the app runner, which is coming soon.
+        </p>
+      </header>
+
+      <div class="card">
+        {% if error_message %}
+        <div class="error-box" role="alert">
+          <p><strong>{{ error_message }}</strong></p>
+          {% if error_suggestion %}
+          <p>{{ error_suggestion }}</p>
+          {% endif %}
+        </div>
+        {% endif %}
+
+        <form method="post" action="/new">
+          <div class="field">
+            <label class="field-label" for="app-name">App name</label>
+            <input
+              id="app-name"
+              type="text"
+              name="name"
+              maxlength="100"
+              required
+              value="{{ name }}"
+            >
+          </div>
+
+          <fieldset>
+            <legend>App type</legend>
+            <div class="radio-row">
+              <label class="radio-option" for="kind-auto">
+                <input
+                  id="kind-auto"
+                  type="radio"
+                  name="kind"
+                  value="auto"
+                  {% if kind == "auto" %}checked{% endif %}
+                >
+                Auto-detect
+              </label>
+              <label class="radio-option" for="kind-html">
+                <input
+                  id="kind-html"
+                  type="radio"
+                  name="kind"
+                  value="html"
+                  {% if kind == "html" %}checked{% endif %}
+                >
+                HTML
+              </label>
+              <label class="radio-option" for="kind-python">
+                <input
+                  id="kind-python"
+                  type="radio"
+                  name="kind"
+                  value="python"
+                  {% if kind == "python" %}checked{% endif %}
+                >
+                Python
+              </label>
+            </div>
+          </fieldset>
+
+          <div class="field">
+            <label class="field-label" for="app-code">Code</label>
+            <textarea
+              id="app-code"
+              name="code"
+              rows="12"
+              required
+              placeholder="Paste your HTML or Python code here..."
+            >{{ code }}</textarea>
+          </div>
+
+          <details {% if requirements %}open{% endif %}>
+            <summary>Extra packages (optional)</summary>
+            <div class="field">
+              <label class="field-label" for="app-requirements">
+                Python packages (requirements.txt)
+              </label>
+              <textarea
+                id="app-requirements"
+                name="requirements"
+                rows="4"
+                placeholder="One package per line, for example: flask"
+              >{{ requirements }}</textarea>
+            </div>
+          </details>
+
+          <button type="submit">Deploy</button>
+        </form>
+      </div>
+    </main>
+  </body>
+</html>
