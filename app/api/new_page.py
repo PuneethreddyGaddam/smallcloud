@@ -42,6 +42,8 @@ if not templates.env.autoescape:  # pragma: no cover - defensive verification
 MAX_PASTED_CODE_BYTES: int = 1 * 1024 * 1024
 """Maximum UTF-8 byte size for pasted code on /new (1 MiB)."""
 
+# Use "same-origin" instead of "no-referrer": no-referrer makes browsers send
+# Origin: null on same-origin form POSTs.
 PAGE_HEADERS: dict[str, str] = {
     "Content-Security-Policy": (
         "default-src 'none'; style-src 'unsafe-inline'; "
@@ -49,7 +51,7 @@ PAGE_HEADERS: dict[str, str] = {
     ),
     "X-Frame-Options": "DENY",
     "X-Content-Type-Options": "nosniff",
-    "Referrer-Policy": "no-referrer",
+    "Referrer-Policy": "same-origin",
     "Cache-Control": "no-store",
 }
 """Strict security headers applied to every response from /new."""
@@ -70,20 +72,54 @@ class _NewPageForm:
     oversized: bool = False
 
 
-def _is_same_origin(request: Request) -> bool:
-    """Return True if Origin is absent or matches the request Host."""
-    origin = request.headers.get("origin")
+def is_same_origin_request(
+    sec_fetch_site: str | None,
+    origin: str | None,
+    host: str | None,
+) -> bool:
+    """Return True if request headers indicate a same-origin (or non-browser) POST.
+
+    Evaluated in strict order without ever raising:
+    1. If ``sec_fetch_site`` is provided, it must strip/lowercase to ``"same-origin"``.
+    2. Else if ``origin`` is None, allow (non-browser clients such as curl).
+    3. Else ``origin`` must not be ``"null"``, must use http/https, and its
+       ``netloc`` must match ``host`` case-insensitively.
+    """
+    if (
+        (sec_fetch_site is not None and not isinstance(sec_fetch_site, str))
+        or (origin is not None and not isinstance(origin, str))
+        or (host is not None and not isinstance(host, str))
+    ):
+        return False
+
+    if sec_fetch_site is not None:
+        return sec_fetch_site.strip().lower() == "same-origin"
+
     if origin is None:
         return True
-    origin_host = urlsplit(origin).netloc.lower()
-    request_host = (request.headers.get("host") or "").lower()
-    return bool(origin_host and origin_host == request_host)
+
+    if not host or origin.strip().lower() == "null":
+        return False
+
+    try:
+        parsed = urlsplit(origin)
+    except ValueError:
+        return False
+
+    return (
+        parsed.scheme.lower() in ("http", "https")
+        and parsed.netloc.lower() == host.lower()
+    )
 
 
 async def _read_form_fields(request: Request) -> _NewPageForm:
     """Parse /new form fields with a 2 MiB ceiling so 1 MiB+1 returns 413."""
     # TODO(T2.4): Replace with real CSRF protection when login exists.
-    if not _is_same_origin(request):
+    if not is_same_origin_request(
+        request.headers.get("sec-fetch-site"),
+        request.headers.get("origin"),
+        request.headers.get("host"),
+    ):
         return _NewPageForm(origin_blocked=True)
 
     try:

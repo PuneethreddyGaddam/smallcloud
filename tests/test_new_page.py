@@ -15,7 +15,12 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 import app.deploy
-from app.api.new_page import MAX_PASTED_CODE_BYTES, PAGE_HEADERS, guess_filename
+from app.api.new_page import (
+    MAX_PASTED_CODE_BYTES,
+    PAGE_HEADERS,
+    guess_filename,
+    is_same_origin_request,
+)
 from app.code_store import MAX_REQUIREMENTS_BYTES
 from app.config import get_settings
 from app.db import Base, dispose_engine, get_engine, get_session_factory
@@ -102,6 +107,7 @@ def test_get_and_post_new_page_static_and_end_to_end(
     get_res = client.get("/new")
     assert get_res.status_code == 200
     _assert_page_headers(get_res.headers)
+    assert get_res.headers["referrer-policy"] == "same-origin"
     assert 'method="post"' in get_res.text
     assert 'action="/new"' in get_res.text
     assert 'name="name"' in get_res.text
@@ -390,35 +396,108 @@ def test_xss_input_is_always_escaped(
 
 
 # ---------------------------------------------------------------------------
-# 8. Same-Origin Check
+# 8. Same-Origin Check (Unit Table & HTTP Integration)
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("sec_fetch_site", "origin", "host", "expected"),
+    [
+        # Sec-Fetch-Site present takes precedence
+        ("same-origin", "null", "localhost:8000", True),
+        ("SAME-ORIGIN", "null", "localhost:8000", True),
+        (" same-origin ", "http://evil.example", "localhost:8000", True),
+        ("cross-site", "http://localhost:8000", "localhost:8000", False),
+        ("same-site", "http://localhost:8000", "localhost:8000", False),
+        ("none", "http://localhost:8000", "localhost:8000", False),
+        ("", "http://localhost:8000", "localhost:8000", False),
+        # No Sec-Fetch-Site, no Origin (curl / CLI) -> allowed
+        (None, None, "localhost:8000", True),
+        (None, None, None, True),
+        # No Sec-Fetch-Site, Origin present -> strict http(s) + netloc == host
+        (None, "http://localhost:8000", "localhost:8000", True),
+        (None, "https://LOCALHOST:8000", "localhost:8000", True),
+        (None, "null", "localhost:8000", False),
+        (None, "NULL", "localhost:8000", False),
+        (None, "http://evil.example", "localhost:8000", False),
+        (None, "http://localhost:8000.evil.com", "localhost:8000", False),
+        (None, "javascript:alert(1)", "localhost:8000", False),
+        (None, "ftp://localhost:8000", "localhost:8000", False),
+        (None, "http://localhost:8000", None, False),
+        (None, "http://[invalid", "localhost:8000", False),
+        # Non-str inputs never raise and return False
+        (123, None, "localhost:8000", False),
+        (None, 123, "localhost:8000", False),
+        (None, "http://localhost:8000", 123, False),
+        (b"same-origin", None, "localhost:8000", False),
+    ],
+)
+def test_is_same_origin_request_table(
+    sec_fetch_site: object,
+    origin: object,
+    host: object,
+    expected: bool,
+) -> None:
+    """8a. Pure unit table for is_same_origin_request."""
+    assert (
+        is_same_origin_request(sec_fetch_site, origin, host)  # type: ignore[arg-type]
+        is expected
+    )
 
 
 def test_same_origin_check(
     page_env: tuple[TestClient, FakeRuntime, Path, Path],
 ) -> None:
-    """8. Cross-origin or null Origin returns 403; same-origin or absent Origin works."""
+    """8b. Browser Sec-Fetch-Site and Origin rules on POST /new."""
     client, _, data_dir, tmp_path = page_env
 
-    evil = client.post(
-        "/new",
-        headers={"origin": "http://evil.example"},
-        data={"name": "Evil", "kind": "html", "code": "<h1>No</h1>"},
-    )
-    assert evil.status_code == 403
-    _assert_page_headers(evil.headers)
-    _assert_no_leaks(evil.text, tmp_path)
-    assert "This form can only be sent from this site." in evil.text
-    _assert_nothing_created(data_dir)
+    # Blocked Sec-Fetch-Site values even when Origin matches Host
+    for blocked_sfs in ("cross-site", "same-site", "none"):
+        blocked = client.post(
+            "/new",
+            headers={
+                "sec-fetch-site": blocked_sfs,
+                "origin": "http://localhost:8000",
+                "host": "localhost:8000",
+            },
+            data={"name": "Blocked", "kind": "html", "code": "<h1>No</h1>"},
+        )
+        assert blocked.status_code == 403
+        _assert_page_headers(blocked.headers)
+        _assert_no_leaks(blocked.text, tmp_path)
+        assert "This form can only be sent from this site." in blocked.text
+        _assert_nothing_created(data_dir)
 
-    null_origin = client.post(
-        "/new",
-        headers={"origin": "null"},
-        data={"name": "Null", "kind": "html", "code": "<h1>No</h1>"},
-    )
-    assert null_origin.status_code == 403
-    _assert_nothing_created(data_dir)
+    # No Sec-Fetch-Site: Origin null or cross-origin -> 403 and nothing created
+    for bad_origin in ("http://evil.example", "null"):
+        evil = client.post(
+            "/new",
+            headers={"origin": bad_origin},
+            data={"name": "Evil", "kind": "html", "code": "<h1>No</h1>"},
+        )
+        assert evil.status_code == 403
+        _assert_page_headers(evil.headers)
+        _assert_no_leaks(evil.text, tmp_path)
+        assert "This form can only be sent from this site." in evil.text
+        _assert_nothing_created(data_dir)
 
+    # Browser behavior: Chrome sends Origin: null with Sec-Fetch-Site: same-origin
+    browser_ok = client.post(
+        "/new",
+        headers={
+            "origin": "null",
+            "sec-fetch-site": "same-origin",
+            "host": "localhost:8000",
+        },
+        data={"name": "Browser App", "kind": "html", "code": "<h1>Chrome</h1>"},
+    )
+    assert browser_ok.status_code == 200
+    _assert_page_headers(browser_ok.headers)
+    with get_session_factory()() as session:
+        created = session.scalar(select(App).where(App.name == "Browser App"))
+        assert created is not None
+
+    # No Sec-Fetch-Site: matching Origin -> 200; no Origin -> 200
     same_origin = client.post(
         "/new",
         headers={"origin": "http://testserver"},
